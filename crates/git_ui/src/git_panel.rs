@@ -9845,6 +9845,7 @@ impl GitPanel {
     /// restored, when `value` is `false` and there's a pending amend.
     pub fn set_amend_pending(&mut self, value: bool, cx: &mut Context<Self>) {
         if value && !self.amend_pending {
+            self.cancel_editor_history(cx);
             let current_message = self.commit_message_buffer(cx).read(cx).text();
             self.original_commit_message = if current_message.trim().is_empty() {
                 None
@@ -11273,6 +11274,21 @@ mod tests {
         cx.simulate_keystrokes("up up");
         assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Older");
 
+        panel.update(&mut cx, |panel, cx| {
+            panel.set_amend_pending(true, cx);
+            panel.commit_message_buffer(cx).update(cx, |buffer, cx| {
+                buffer.set_text("HEAD message", cx);
+            });
+            panel.set_amend_pending(false, cx);
+        });
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), draft);
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+        });
+        cx.simulate_keystrokes("up up");
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), "Older");
+
         workspace.update_in(&mut cx, |workspace, window, cx| {
             CommitModal::toggle(workspace, None, window, cx);
         });
@@ -11674,6 +11690,11 @@ mod tests {
             panel.record_commit_history(&repository_path, "First pending message".into(), cx);
         });
         cx.run_until_parked();
+        assert!(
+            workspace.read_with(&cx, |workspace, _| workspace.has_notification(
+                &NotificationId::Named("commit-message-history-save-error".into())
+            ))
+        );
         assert_eq!(
             database
                 .read_kvp(&key)
