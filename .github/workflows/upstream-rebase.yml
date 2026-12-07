@@ -1,0 +1,125 @@
+name: Rebase onto upstream
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: upstream-rebase
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: owner/repo
+  UPSTREAM_BRANCH: main
+  # Comma-separated. Set a repo variable REBASE_BRANCHES to change this
+  # without committing to the default branch.
+  BRANCHES: ${{ vars.REBASE_BRANCHES || '' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      branches: ${{ steps.split.outputs.branches }}
+    steps:
+      - id: split
+        run: |
+          json=$(jq -cn --arg s "$BRANCHES" \
+            '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique')
+          echo "branches=$json" >> "$GITHUB_OUTPUT"
+
+  rebase:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.prepare.outputs.branches) }}
+    name: rebase ${{ matrix.branch }}
+    env:
+      BRANCH: ${{ matrix.branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Rebase onto upstream
+        id: rebase
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch upstream "$UPSTREAM_BRANCH"
+
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "status=uptodate" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git rebase "upstream/$UPSTREAM_BRANCH"; then
+            git push --force-with-lease origin "HEAD:$BRANCH"
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "status=conflict"
+              echo "files<<ghadelimiter"
+              git diff --name-only --diff-filter=U
+              echo "ghadelimiter"
+            } >> "$GITHUB_OUTPUT"
+            git rebase --abort
+          fi
+
+      - name: Open issue on conflict
+        if: steps.rebase.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: ${{ steps.rebase.outputs.files }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          TITLE="Rebase of \`$BRANCH\` onto ${UPSTREAM}@${UPSTREAM_BRANCH} has conflicts"
+          gh label create upstream-conflict --color D93F0B 2>/dev/null || true
+
+          existing=$(gh issue list --label upstream-conflict --state open --limit 100 \
+            --json number,title | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number')
+
+          if [ -z "$existing" ]; then
+            cat > body.md <<EOF
+          Automatic rebase of \`$BRANCH\` failed. Conflicting files:
+
+          \`\`\`
+          $FILES
+          \`\`\`
+
+          Resolve locally:
+
+          \`\`\`
+          git remote add upstream https://github.com/${UPSTREAM}.git   # once
+          git fetch upstream && git checkout $BRANCH
+          git rebase upstream/$UPSTREAM_BRANCH
+          # fix conflicts, git rebase --continue
+          git push --force-with-lease origin $BRANCH
+          \`\`\`
+          EOF
+            # strip the YAML indentation from the heredoc
+            sed -i 's/^          //' body.md
+            gh issue create --title "$TITLE" --label upstream-conflict \
+              --assignee "$OWNER" --body-file body.md
+          fi
+
+      - name: Close stale conflict issue
+        if: steps.rebase.outputs.status != 'conflict'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="Rebase of \`$BRANCH\` onto ${UPSTREAM}@${UPSTREAM_BRANCH} has conflicts"
+          gh issue list --label upstream-conflict --state open --limit 100 \
+            --json number,title | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number' |
+          while read -r n; do
+            gh issue close "$n" --comment "Rebase now succeeds; closing."
+          done
