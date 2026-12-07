@@ -1,4 +1,4 @@
-name: Rebase onto upstream
+name: Upstream sync and rebase contributions
 
 on:
   schedule:
