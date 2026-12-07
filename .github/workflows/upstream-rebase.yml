@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UPSTREAM: owner/repo
+  UPSTREAM: zed-industries/zed
   UPSTREAM_BRANCH: main
   # Comma-separated. Set a repo variable REBASE_BRANCHES to change this
   # without committing to the default branch.
